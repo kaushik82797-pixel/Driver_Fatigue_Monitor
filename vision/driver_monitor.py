@@ -1,6 +1,6 @@
 """
 Driver Fatigue & Distraction Safety Monitor
-Standalone Prototype 4: Combined Eye-Closure & Yawning Monitoring Engine
+Combined Driver Engine with Head Pose, Road Attention & Mobile Phone Detection
 
 Performs simultaneous real-time driver state monitoring using a single webcam
 stream and a single MediaPipe FaceLandmarker instance per frame.
@@ -8,7 +8,10 @@ stream and a single MediaPipe FaceLandmarker instance per frame.
 Metrics:
     - Eye Aspect Ratio (EAR) for both eyes (Soukupova & Cech)
     - Mouth Aspect Ratio (MAR) for mouth opening
-    - Dual independent state machines for drowsiness & yawning detection
+    - Head pose orientation (Yaw, Pitch, Roll) with neutral calibration
+    - Road attention tracking and continuous look-away alerts
+    - Mobile phone detection & usage monitoring (YOLOv8)
+    - Multi-factor independent state machines for drowsiness, yawning, gaze distraction & phone use
 
 Disclaimer:
 This prototype is an educational and coursework demonstration. It is NOT
@@ -21,10 +24,48 @@ Controls:
 
 import sys
 import os
+import time
 import argparse
 import urllib.request
+from typing import Optional, Dict, Any, List
 import numpy as np
 import cv2
+
+try:
+    from vision.head_pose import (
+        estimate_head_pose,
+        classify_head_direction,
+        draw_head_pose_info,
+        HeadPoseCalibrator,
+    )
+except ImportError:
+    try:
+        from head_pose import (
+            estimate_head_pose,
+            classify_head_direction,
+            draw_head_pose_info,
+            HeadPoseCalibrator,
+        )
+    except ImportError:
+        estimate_head_pose = None
+        classify_head_direction = None
+        draw_head_pose_info = None
+        HeadPoseCalibrator = None
+
+try:
+    from vision.phone_detector import (
+        PhoneDetector,
+        draw_phone_detection,
+    )
+except ImportError:
+    try:
+        from phone_detector import (
+            PhoneDetector,
+            draw_phone_detection,
+        )
+    except ImportError:
+        PhoneDetector = None
+        draw_phone_detection = None
 
 # =====================================================================
 # Landmark Indices (MediaPipe Face Mesh)
@@ -168,7 +209,13 @@ def evaluate_driver_state(
     mar_threshold: float = 0.50,
     eye_consecutive_frames: int = 20,
     mouth_consecutive_frames: int = 25,
-    face_detected: bool = True
+    face_detected: bool = True,
+    head_pose: dict = None,
+    head_direction: str = "FORWARD",
+    look_away_frames: int = 0,
+    look_away_duration: float = 0.0,
+    look_away_threshold_seconds: float = 2.0,
+    phone_data: Optional[Dict[str, Any]] = None,
 ) -> dict:
     """
     Single, documented decision/status function for driver state evaluation.
@@ -180,6 +227,13 @@ def evaluate_driver_state(
     """
     ear_avg = float((ear_left + ear_right) / 2.0) if face_detected else 0.0
 
+    # Extract phone telemetry
+    phone_detected = bool(phone_data and phone_data.get("phone_detected", False))
+    phone_confidence = float(phone_data.get("phone_confidence", 0.0)) if phone_data else 0.0
+    phone_status = phone_data.get("phone_detection_status", "NO_PHONE") if phone_data else "NO_PHONE"
+    phone_alert = bool(phone_data and phone_data.get("phone_alert", False))
+    phone_boxes = phone_data.get("boxes", []) if phone_data else []
+
     if not face_detected:
         return {
             "face_detected": False,
@@ -187,22 +241,52 @@ def evaluate_driver_state(
                 "ear_left": 0.0,
                 "ear_right": 0.0,
                 "ear_avg": 0.0,
-                "mar": 0.0
+                "mar": 0.0,
+                "yaw": 0.0,
+                "pitch": 0.0,
+                "roll": 0.0,
+                "phone_confidence": round(phone_confidence, 3),
             },
             "counters": {
                 "eye_closed_frames": 0,
-                "mouth_open_frames": 0
+                "mouth_open_frames": 0,
+                "look_away_frames": 0,
+                "look_away_duration": 0.0,
             },
             "states": {
                 "eye_state": "NO_FACE",
                 "mouth_state": "NO_FACE",
-                "primary_status": "No Face Detected"
+                "primary_status": "No Face Detected",
+                "head_direction": "NO_FACE",
+                "road_attention": "NO_FACE",
+                "phone_detection_status": phone_status,
             },
             "alerts": {
                 "drowsiness_warning": False,
                 "yawn_alert": False,
-                "dual_alert": False
-            }
+                "dual_alert": False,
+                "look_away_warning": False,
+                "phone_alert": False,
+            },
+            "head_pose": {
+                "yaw": 0.0,
+                "pitch": 0.0,
+                "roll": 0.0,
+                "direction": "NO_FACE",
+                "available": False,
+            },
+            "phone": {
+                "phone_detected": phone_detected,
+                "phone_confidence": round(phone_confidence, 3),
+                "phone_detection_status": phone_status,
+                "phone_alert": False,
+                "boxes": phone_boxes,
+            },
+            # Top-level convenience aliases
+            "phone_detected": phone_detected,
+            "phone_confidence": round(phone_confidence, 3),
+            "phone_detection_status": phone_status,
+            "phone_alert": False,
         }
 
     # Evaluate eye closure state
@@ -229,6 +313,26 @@ def evaluate_driver_state(
 
     dual_alert = drowsiness_warning and yawn_alert
 
+    # Evaluate head pose and road attention independently from fatigue
+    pose_available = bool(head_pose is not None and isinstance(head_pose, dict) and "yaw" in head_pose)
+    yaw_val = round(float(head_pose["yaw"]), 1) if pose_available else 0.0
+    pitch_val = round(float(head_pose["pitch"]), 1) if pose_available else 0.0
+    roll_val = round(float(head_pose["roll"]), 1) if pose_available else 0.0
+
+    look_away_warning = bool(
+        look_away_duration >= look_away_threshold_seconds
+        and head_direction not in ("FORWARD", "NO_FACE")
+    )
+
+    if head_direction == "FORWARD":
+        road_attention = "ATTENTIVE"
+    elif look_away_warning:
+        road_attention = "DISTRACTED"
+    elif head_direction in ("LEFT", "RIGHT", "UP", "DOWN"):
+        road_attention = "LOOKING_AWAY"
+    else:
+        road_attention = "ATTENTIVE"
+
     # Determine primary readable status without overwriting concurrent alerts
     if dual_alert:
         primary_status = "CRITICAL: DROWSINESS & YAWNING!"
@@ -236,12 +340,20 @@ def evaluate_driver_state(
         primary_status = "DROWSINESS WARNING!"
     elif yawn_alert:
         primary_status = "YAWNING ALERT!"
+    elif phone_alert:
+        primary_status = "DISTRACTION: CELL PHONE USAGE!"
+    elif look_away_warning:
+        primary_status = f"DISTRACTION WARNING: Looking {head_direction}!"
     elif eye_state == "EYES_CLOSED" and mouth_state == "POSSIBLE_YAWN":
         primary_status = f"Closed ({eye_closed_frames}) & Yawn ({mouth_open_frames})"
     elif eye_state == "EYES_CLOSED":
         primary_status = f"Eyes Closed ({eye_closed_frames}/{eye_consecutive_frames})"
     elif mouth_state == "POSSIBLE_YAWN":
         primary_status = f"Possible Yawn ({mouth_open_frames}/{mouth_consecutive_frames})"
+    elif road_attention == "LOOKING_AWAY":
+        primary_status = f"Looking {head_direction} ({look_away_duration:.1f}s)"
+    elif phone_detected and phone_status == "PHONE_VISIBLE":
+        primary_status = "NORMAL (Phone Visible, Not in Use)"
     else:
         primary_status = "NORMAL (Driver Alert)"
 
@@ -251,22 +363,52 @@ def evaluate_driver_state(
             "ear_left": round(float(ear_left), 3),
             "ear_right": round(float(ear_right), 3),
             "ear_avg": round(float(ear_avg), 3),
-            "mar": round(float(mar), 3)
+            "mar": round(float(mar), 3),
+            "yaw": yaw_val,
+            "pitch": pitch_val,
+            "roll": roll_val,
+            "phone_confidence": round(phone_confidence, 3),
         },
         "counters": {
             "eye_closed_frames": eye_closed_frames,
-            "mouth_open_frames": mouth_open_frames
+            "mouth_open_frames": mouth_open_frames,
+            "look_away_frames": look_away_frames,
+            "look_away_duration": round(float(look_away_duration), 2),
         },
         "states": {
             "eye_state": eye_state,
             "mouth_state": mouth_state,
-            "primary_status": primary_status
+            "primary_status": primary_status,
+            "head_direction": head_direction,
+            "road_attention": road_attention,
+            "phone_detection_status": phone_status,
         },
         "alerts": {
             "drowsiness_warning": drowsiness_warning,
             "yawn_alert": yawn_alert,
-            "dual_alert": dual_alert
-        }
+            "dual_alert": dual_alert,
+            "look_away_warning": look_away_warning,
+            "phone_alert": phone_alert,
+        },
+        "head_pose": {
+            "yaw": yaw_val,
+            "pitch": pitch_val,
+            "roll": roll_val,
+            "direction": head_direction,
+            "available": pose_available,
+        },
+        "phone": {
+            "phone_detected": phone_detected,
+            "phone_confidence": round(phone_confidence, 3),
+            "phone_detection_status": phone_status,
+            "phone_alert": phone_alert,
+            "boxes": phone_boxes,
+        },
+        # Top-level convenience aliases
+        "phone_detected": phone_detected,
+        "phone_confidence": round(phone_confidence, 3),
+        "phone_detection_status": phone_status,
+        "phone_alert": phone_alert,
     }
 
 
@@ -307,13 +449,16 @@ def run_driver_monitor(
     mar_threshold: float = 0.50,
     eye_consecutive_frames: int = 20,
     mouth_consecutive_frames: int = 25,
+    look_away_threshold_seconds: float = 2.0,
     max_frames: int = None,
     headless: bool = False,
-    model_path: str = "models/face_landmarker.task"
+    model_path: str = "models/face_landmarker.task",
+    phone_model_path: str = "models/yolov8n.pt",
 ):
     """
     Runs combined webcam ingestion loop, MediaPipe landmark extraction,
-    and concurrent drowsiness/yawning detection.
+    concurrent drowsiness/yawning detection, head pose calibration, road attention tracking,
+    and real-time mobile phone usage detection.
     """
     import mediapipe as mp
 
@@ -323,7 +468,9 @@ def run_driver_monitor(
     print(f"Camera Index:                {camera_index}")
     print(f"EAR Threshold:               {ear_threshold:.2f} (Consecutive Frames: {eye_consecutive_frames})")
     print(f"MAR Threshold:               {mar_threshold:.2f} (Consecutive Frames: {mouth_consecutive_frames})")
+    print(f"Look-Away Threshold:         {look_away_threshold_seconds:.1f}s")
     print(f"Model Path:                  {model_path}")
+    print(f"Phone Model Path:            {phone_model_path}")
     print("=" * 72)
 
     # 1. Initialize Landmarker
@@ -332,7 +479,11 @@ def run_driver_monitor(
         print("[ERROR] Failed to initialize MediaPipe FaceLandmarker.")
         return 1
 
-    # 2. Open Camera
+    # 2. Initialize Phone Detector & Calibrator
+    phone_detector = PhoneDetector(phone_model_path) if PhoneDetector else None
+    calibrator = HeadPoseCalibrator() if HeadPoseCalibrator else None
+
+    # 3. Open Camera
     if sys.platform.startswith("win"):
         cap = cv2.VideoCapture(camera_index, cv2.CAP_DSHOW)
     else:
@@ -354,6 +505,10 @@ def run_driver_monitor(
     frame_count = 0
     eye_closed_frames = 0
     mouth_open_frames = 0
+    look_away_frames = 0
+    look_away_start_time = None
+    look_away_duration = 0.0
+    consecutive_face_missing_frames = 0
     window_name = "Driver Safety Monitor - Combined Driver Engine (Prototype 4)"
 
     try:
@@ -365,6 +520,7 @@ def run_driver_monitor(
 
             frame_count += 1
             h, w = frame.shape[:2]
+            now = time.monotonic()
 
             # Ingest frame into MediaPipe
             rgb_frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
@@ -375,8 +531,12 @@ def run_driver_monitor(
             ear_left = 0.0
             ear_right = 0.0
             mar_val = 0.0
+            pose = None
+            head_direction = "NO_FACE"
+            landmarks = None
 
             if face_detected:
+                consecutive_face_missing_frames = 0
                 landmarks = detection_result.face_landmarks[0]
 
                 def to_pixel(idx):
@@ -406,7 +566,24 @@ def run_driver_monitor(
                     p_top_r, p_bot_r
                 )
 
-                # Update frame counters
+                # Head Pose Estimation & Neutral Calibration
+                if estimate_head_pose is not None:
+                    try:
+                        pose = estimate_head_pose(landmarks, w, h)
+                        if pose is not None:
+                            if calibrator and not calibrator.is_calibrated:
+                                calibrator.add_sample(pose)
+                            neutral = calibrator.get_neutral() if calibrator else None
+                            head_direction = classify_head_direction(pose, neutral_pose=neutral)
+                        else:
+                            head_direction = "NO_FACE"
+                    except Exception:
+                        pose = None
+                        head_direction = "NO_FACE"
+                else:
+                    head_direction = "FORWARD"
+
+                # Update frame counters for fatigue
                 if ear_avg < ear_threshold:
                     eye_closed_frames += 1
                 else:
@@ -417,11 +594,44 @@ def run_driver_monitor(
                 else:
                     mouth_open_frames = max(0, mouth_open_frames - 1)
 
+                # Update road attention counters
+                if head_direction in ("LEFT", "RIGHT", "UP", "DOWN"):
+                    if look_away_start_time is None:
+                        look_away_start_time = now
+                    look_away_duration = now - look_away_start_time
+                    look_away_frames += 1
+                elif head_direction == "FORWARD":
+                    look_away_start_time = None
+                    look_away_duration = 0.0
+                    look_away_frames = 0
+                else:
+                    if look_away_start_time is not None:
+                        look_away_duration = now - look_away_start_time
+                        look_away_frames += 1
+
             else:
+                consecutive_face_missing_frames += 1
                 eye_closed_frames = 0
                 mouth_open_frames = 0
+                if look_away_start_time is not None and consecutive_face_missing_frames <= 15:
+                    look_away_duration = now - look_away_start_time
+                    look_away_frames += 1
+                    head_direction = "LOOKING_AWAY"
+                else:
+                    look_away_start_time = None
+                    look_away_duration = 0.0
+                    look_away_frames = 0
+                    head_direction = "NO_FACE"
 
-            # 3. Evaluate unified driver state via documented decision function
+            # 4. Mobile Phone Detection (Reusing frame & landmarks)
+            phone_data = None
+            if phone_detector:
+                try:
+                    phone_data = phone_detector.detect(frame, face_landmarks=landmarks)
+                except Exception:
+                    phone_data = None
+
+            # 5. Evaluate unified driver state via documented decision function
             state = evaluate_driver_state(
                 ear_left=ear_left,
                 ear_right=ear_right,
@@ -432,7 +642,13 @@ def run_driver_monitor(
                 mar_threshold=mar_threshold,
                 eye_consecutive_frames=eye_consecutive_frames,
                 mouth_consecutive_frames=mouth_consecutive_frames,
-                face_detected=face_detected
+                face_detected=face_detected,
+                head_pose=pose,
+                head_direction=head_direction,
+                look_away_frames=look_away_frames,
+                look_away_duration=look_away_duration,
+                look_away_threshold_seconds=look_away_threshold_seconds,
+                phone_data=phone_data,
             )
 
             # Determine contour colors based on states
@@ -454,17 +670,49 @@ def run_driver_monitor(
             if face_detected:
                 draw_driver_mesh(frame, landmarks, w, h, eye_color, mouth_color)
 
-            # 4. Render Telemetry HUD Card
+            # Draw Head Pose Telemetry
+            if draw_head_pose_info is not None:
+                neutral = calibrator.get_neutral() if calibrator else None
+                draw_head_pose_info(frame, pose, head_direction, neutral_pose=neutral)
+
+            # Draw Phone Detections (boxes & status)
+            if draw_phone_detection is not None and phone_data:
+                draw_phone_detection(frame, phone_data)
+
+            # If prolonged look-away warning active, draw dedicated banner
+            if state["alerts"]["look_away_warning"]:
+                cv2.putText(
+                    frame,
+                    f"DISTRACTION ALERT: Looking {head_direction} ({look_away_duration:.1f}s)",
+                    (20, 192),
+                    cv2.FONT_HERSHEY_SIMPLEX,
+                    0.55,
+                    (0, 0, 255),
+                    2,
+                    cv2.LINE_AA,
+                )
+
+            # 6. Render Telemetry HUD Card
             cv2.rectangle(frame, (10, 10), (490, 140), (15, 15, 15), -1)
             cv2.rectangle(frame, (10, 10), (490, 140), (55, 55, 55), 1)
 
             # Primary status line
             overall_color = (0, 220, 0)
-            if state["alerts"]["dual_alert"]:
+            any_critical = (
+                state["alerts"]["dual_alert"]
+                or state["alerts"]["drowsiness_warning"]
+                or state["alerts"]["yawn_alert"]
+                or state["alerts"]["look_away_warning"]
+                or state["alerts"]["phone_alert"]
+            )
+            if any_critical:
                 overall_color = (0, 0, 255)
-            elif state["alerts"]["drowsiness_warning"] or state["alerts"]["yawn_alert"]:
-                overall_color = (0, 0, 255)
-            elif state["states"]["eye_state"] == "EYES_CLOSED" or state["states"]["mouth_state"] == "POSSIBLE_YAWN":
+            elif (
+                state["states"]["eye_state"] == "EYES_CLOSED"
+                or state["states"]["mouth_state"] == "POSSIBLE_YAWN"
+                or state["states"]["road_attention"] == "LOOKING_AWAY"
+                or state["states"]["phone_detection_status"] == "PHONE_VISIBLE"
+            ):
                 overall_color = (0, 165, 255)
 
             cv2.putText(
@@ -472,7 +720,7 @@ def run_driver_monitor(
                 f"Status: {state['states']['primary_status']}",
                 (20, 36),
                 cv2.FONT_HERSHEY_SIMPLEX,
-                0.68,
+                0.62,
                 overall_color,
                 2
             )
@@ -480,7 +728,7 @@ def run_driver_monitor(
             # Line 2: Eye Telemetry
             eye_info = (
                 f"Eyes: {state['states']['eye_state']} | "
-                f"EAR: {state['metrics']['ear_avg']:.3f} (L:{state['metrics']['ear_left']:.2f}, R:{state['metrics']['ear_right']:.2f}) | "
+                f"EAR: {state['metrics']['ear_avg']:.3f} | "
                 f"Closed: {state['counters']['eye_closed_frames']}/{eye_consecutive_frames}"
             )
             cv2.putText(frame, eye_info, (20, 64), cv2.FONT_HERSHEY_SIMPLEX, 0.42, (230, 230, 230), 1)
@@ -488,37 +736,39 @@ def run_driver_monitor(
             # Line 3: Mouth Telemetry
             mouth_info = (
                 f"Mouth: {state['states']['mouth_state']} | "
-                f"MAR: {state['metrics']['mar']:.3f} (Thresh: {mar_threshold:.2f}) | "
+                f"MAR: {state['metrics']['mar']:.3f} | "
                 f"Yawn: {state['counters']['mouth_open_frames']}/{mouth_consecutive_frames}"
             )
             cv2.putText(frame, mouth_info, (20, 88), cv2.FONT_HERSHEY_SIMPLEX, 0.42, (230, 230, 230), 1)
 
             # Line 4: Concurrent Alert Badges
-            drowsy_badge = "[DROWSY: ON]" if state["alerts"]["drowsiness_warning"] else "[DROWSY: OFF]"
-            yawn_badge = "[YAWN: ON]" if state["alerts"]["yawn_alert"] else "[YAWN: OFF]"
+            drowsy_b = "[DROWSY: ON]" if state["alerts"]["drowsiness_warning"] else "[DROWSY: OFF]"
+            yawn_b = "[YAWN: ON]" if state["alerts"]["yawn_alert"] else "[YAWN: OFF]"
+            distract_b = "[GAZE: ON]" if state["alerts"]["look_away_warning"] else "[GAZE: OFF]"
+            phone_b = "[PHONE: ON]" if state["alerts"]["phone_alert"] else "[PHONE: OFF]"
             cv2.putText(
                 frame,
-                f"Alert Flags: {drowsy_badge}  {yawn_badge}",
+                f"{drowsy_b}  {yawn_b}  {distract_b}  {phone_b}",
                 (20, 112),
                 cv2.FONT_HERSHEY_SIMPLEX,
-                0.46,
-                (0, 0, 255) if (state["alerts"]["drowsiness_warning"] or state["alerts"]["yawn_alert"]) else (0, 200, 0),
+                0.40,
+                (0, 0, 255) if any_critical else (0, 200, 0),
                 1
             )
 
             # Line 5: Coursework Disclaimer
             cv2.putText(
                 frame,
-                "Prototype 4: Combined Drowsiness & Yawn Monitor (Coursework Prototype)",
+                "Driver Safety Monitor (Coursework Prototype) - Multi-Signal AI",
                 (20, 131),
                 cv2.FONT_HERSHEY_SIMPLEX,
-                0.35,
+                0.33,
                 (120, 120, 120),
                 1
             )
 
-            # Flashing border warning when any alert is active
-            if (state["alerts"]["drowsiness_warning"] or state["alerts"]["yawn_alert"]) and (frame_count % 6 < 3):
+            # Flashing border warning when any critical alert is active
+            if any_critical and (frame_count % 6 < 3):
                 border_color = (0, 0, 255)
                 cv2.rectangle(frame, (0, 0), (w - 1, h - 1), border_color, 6)
 
@@ -548,13 +798,13 @@ def run_driver_monitor(
 
 
 # =====================================================================
-# Synthetic Tests (EAR, MAR, Decision Engine)
+# Synthetic Tests (EAR, MAR, Decision Engine, Head Pose, Attention & Phone)
 # =====================================================================
 
 def run_synthetic_tests() -> bool:
     """
     Executes automated synthetic unit tests verifying EAR math, MAR math,
-    and the driver state decision logic without requiring a camera or person.
+    head pose geometry, road attention, and mobile phone detection states.
     """
     print("\n" + "=" * 60)
     print(" Running Synthetic Validation Tests for Driver Monitor ")
@@ -598,6 +848,9 @@ def run_synthetic_tests() -> bool:
     assert s_norm["states"]["mouth_state"] == "MOUTH_NORMAL"
     assert s_norm["alerts"]["drowsiness_warning"] is False
     assert s_norm["alerts"]["yawn_alert"] is False
+    assert s_norm["alerts"]["look_away_warning"] is False
+    assert s_norm["alerts"]["phone_alert"] is False
+    assert s_norm["states"]["road_attention"] == "ATTENTIVE"
     print("[PASS] evaluate_driver_state(): Normal State Verified")
 
     # 4. Decision Engine: Drowsiness Warning Only
@@ -624,6 +877,102 @@ def run_synthetic_tests() -> bool:
     assert "CRITICAL" in s_dual["states"]["primary_status"]
     print("[PASS] evaluate_driver_state(): Dual Concurrent Alert Verified")
 
+    # 7. Road Attention: Brief Look Away (< threshold -> No Warning, Separate from Fatigue)
+    pose_left = {"yaw": -24.5, "pitch": 2.1, "roll": -1.0}
+    s_glance = evaluate_driver_state(
+        0.30, 0.30, 0.08, 0, 0,
+        head_pose=pose_left,
+        head_direction="LEFT",
+        look_away_frames=10,
+        look_away_duration=0.5,
+        look_away_threshold_seconds=2.0
+    )
+    assert s_glance["states"]["road_attention"] == "LOOKING_AWAY"
+    assert s_glance["alerts"]["look_away_warning"] is False
+    assert s_glance["alerts"]["drowsiness_warning"] is False
+    assert s_glance["metrics"]["yaw"] == -24.5
+    print("[PASS] evaluate_driver_state(): Brief Glance Away Verified (No Warning)")
+
+    # 8. Road Attention: Sustained Look Away (>= threshold -> Look-Away Warning, Separate from Fatigue)
+    s_distracted = evaluate_driver_state(
+        0.30, 0.30, 0.08, 0, 0,
+        head_pose=pose_left,
+        head_direction="LEFT",
+        look_away_frames=60,
+        look_away_duration=2.5,
+        look_away_threshold_seconds=2.0
+    )
+    assert s_distracted["states"]["road_attention"] == "DISTRACTED"
+    assert s_distracted["alerts"]["look_away_warning"] is True
+    assert s_distracted["alerts"]["drowsiness_warning"] is False
+    assert s_distracted["alerts"]["yawn_alert"] is False
+    assert "DISTRACTION WARNING" in s_distracted["states"]["primary_status"]
+    print("[PASS] evaluate_driver_state(): Sustained Look Away Verified (Distraction Warning Active)")
+
+    # 9. Road Attention: Reset on Return to FORWARD
+    pose_forward = {"yaw": 1.2, "pitch": -0.8, "roll": 0.5}
+    s_reset = evaluate_driver_state(
+        0.30, 0.30, 0.08, 0, 0,
+        head_pose=pose_forward,
+        head_direction="FORWARD",
+        look_away_frames=0,
+        look_away_duration=0.0,
+        look_away_threshold_seconds=2.0
+    )
+    assert s_reset["states"]["road_attention"] == "ATTENTIVE"
+    assert s_reset["alerts"]["look_away_warning"] is False
+    print("[PASS] evaluate_driver_state(): Return to FORWARD Resets Attention Timer")
+
+    # 10. No Face State Handling
+    s_noface = evaluate_driver_state(0.0, 0.0, 0.0, 0, 0, face_detected=False)
+    assert s_noface["face_detected"] is False
+    assert s_noface["states"]["head_direction"] == "NO_FACE"
+    assert s_noface["states"]["road_attention"] == "NO_FACE"
+    assert s_noface["alerts"]["look_away_warning"] is False
+    assert s_noface["alerts"]["phone_alert"] is False
+    print("[PASS] evaluate_driver_state(): No Face State Verified")
+
+    # 11. Phone Visible Only (Benign, No Alert)
+    phone_vis = {
+        "phone_detected": True,
+        "phone_confidence": 0.85,
+        "phone_detection_status": "PHONE_VISIBLE",
+        "phone_alert": False,
+        "boxes": [{"x1": 500, "y1": 400, "x2": 580, "y2": 460, "confidence": 0.85, "status": "PHONE_VISIBLE"}],
+    }
+    s_phone_vis = evaluate_driver_state(
+        0.30, 0.30, 0.08, 0, 0,
+        head_pose=pose_forward,
+        head_direction="FORWARD",
+        phone_data=phone_vis
+    )
+    assert s_phone_vis["states"]["phone_detection_status"] == "PHONE_VISIBLE"
+    assert s_phone_vis["alerts"]["phone_alert"] is False
+    assert s_phone_vis["alerts"]["drowsiness_warning"] is False
+    assert s_phone_vis["alerts"]["look_away_warning"] is False
+    print("[PASS] evaluate_driver_state(): Phone Visible Only (No Alert)")
+
+    # 12. Phone Usage Confirmed (Dangerous, Triggers Alert)
+    phone_use = {
+        "phone_detected": True,
+        "phone_confidence": 0.92,
+        "phone_detection_status": "PHONE_USAGE",
+        "phone_alert": True,
+        "boxes": [{"x1": 200, "y1": 180, "x2": 260, "y2": 260, "confidence": 0.92, "status": "PHONE_USAGE"}],
+    }
+    s_phone_use = evaluate_driver_state(
+        0.30, 0.30, 0.08, 0, 0,
+        head_pose=pose_forward,
+        head_direction="FORWARD",
+        phone_data=phone_use
+    )
+    assert s_phone_use["states"]["phone_detection_status"] == "PHONE_USAGE"
+    assert s_phone_use["alerts"]["phone_alert"] is True
+    assert s_phone_use["alerts"]["drowsiness_warning"] is False
+    assert s_phone_use["alerts"]["look_away_warning"] is False
+    assert "CELL PHONE USAGE" in s_phone_use["states"]["primary_status"]
+    print("[PASS] evaluate_driver_state(): Confirmed Phone Usage Verified (Alert Active)")
+
     print("=" * 60)
     print(" All Synthetic Unit Tests PASSED Successfully! ")
     print("=" * 60 + "\n")
@@ -641,9 +990,11 @@ def main():
     parser.add_argument("--mar-thresh", type=float, default=0.50, help="MAR threshold for yawning (default: 0.50)")
     parser.add_argument("--eye-frames", type=int, default=20, help="Consecutive closed-eye frames before warning (default: 20)")
     parser.add_argument("--yawn-frames", type=int, default=25, help="Consecutive open-mouth frames before alert (default: 25)")
+    parser.add_argument("--look-away-thresh", type=float, default=2.0, help="Consecutive look-away duration before warning (default: 2.0s)")
     parser.add_argument("--frames", type=int, default=None, help="Exit after N frames (for automated verification)")
     parser.add_argument("--headless", action="store_true", help="Run without opening GUI display window")
     parser.add_argument("--model-path", type=str, default="models/face_landmarker.task", help="Path to MediaPipe model asset")
+    parser.add_argument("--phone-model-path", type=str, default="models/yolov8n.pt", help="Path to YOLOv8 phone model weights")
     parser.add_argument("--run-tests", action="store_true", help="Run automated synthetic validation tests and exit")
     args = parser.parse_args()
 
@@ -657,9 +1008,11 @@ def main():
         mar_threshold=args.mar_thresh,
         eye_consecutive_frames=args.eye_frames,
         mouth_consecutive_frames=args.yawn_frames,
+        look_away_threshold_seconds=args.look_away_thresh,
         max_frames=args.frames,
         headless=args.headless,
-        model_path=args.model_path
+        model_path=args.model_path,
+        phone_model_path=args.phone_model_path,
     )
     sys.exit(exit_code)
 

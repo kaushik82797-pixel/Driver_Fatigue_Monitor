@@ -1,7 +1,8 @@
 """
 Automated unit tests for backend FastAPI monitoring integration.
 Verifies status payload structure, idle state, invalid camera handling,
-duplicate start protection, and clean stop behavior without requiring a physical camera.
+duplicate start protection, clean stop behavior, and head pose / road attention field exposure
+without requiring a physical camera.
 """
 
 import sys
@@ -22,6 +23,7 @@ from backend.main import (
     get_monitor_status,
     start_monitor,
     stop_monitor,
+    calibrate_head_pose,
     monitor_manager,
     StartMonitorRequest,
 )
@@ -62,6 +64,50 @@ def test_initial_monitor_status_is_idle():
     with pytest.raises(HTTPException) as exc_info:
         backend_main.stream_monitor()
     assert exc_info.value.status_code == 409
+
+
+def test_monitor_status_contains_head_pose_and_road_attention_fields():
+    """Verify status payload contains all head pose and attention fields in addition to fatigue fields."""
+    payload = get_monitor_status()
+    eval_dict = payload["evaluation"]
+    assert "ear_left" in eval_dict["metrics"]
+    assert "ear_right" in eval_dict["metrics"]
+    assert "ear_avg" in eval_dict["metrics"]
+    assert "mar" in eval_dict["metrics"]
+    assert "yaw" in eval_dict["metrics"]
+    assert "pitch" in eval_dict["metrics"]
+    assert "roll" in eval_dict["metrics"]
+
+    assert "eye_closed_frames" in eval_dict["counters"]
+    assert "mouth_open_frames" in eval_dict["counters"]
+    assert "look_away_frames" in eval_dict["counters"]
+    assert "look_away_duration" in eval_dict["counters"]
+
+    assert "eye_state" in eval_dict["states"]
+    assert "mouth_state" in eval_dict["states"]
+    assert "primary_status" in eval_dict["states"]
+    assert "head_direction" in eval_dict["states"]
+    assert "road_attention" in eval_dict["states"]
+
+    assert "drowsiness_warning" in eval_dict["alerts"]
+    assert "yawn_alert" in eval_dict["alerts"]
+    assert "dual_alert" in eval_dict["alerts"]
+    assert "look_away_warning" in eval_dict["alerts"]
+    assert "phone_alert" in eval_dict["alerts"]
+
+    assert "head_pose" in eval_dict
+    assert "phone" in eval_dict
+    assert "calibration" in payload
+    assert "phone" in payload
+    assert "look_away_threshold_seconds" in payload["config"]
+
+
+def test_calibrate_endpoint():
+    """Verify POST /api/monitor/calibrate resets neutral pose calibration."""
+    res = calibrate_head_pose()
+    assert res["status"] == "calibrating"
+    assert "calibration" in res
+    assert res["calibration"]["is_calibrated"] is False
 
 
 def test_stop_when_idle_raises_http_400():
@@ -120,9 +166,10 @@ def test_start_and_stop_with_mocked_camera(monkeypatch, tmp_path):
     monkeypatch.setattr(backend_main.cv2, "VideoCapture", Mock(return_value=cap))
     monkeypatch.setattr(backend_main, "initialize_landmarker", Mock(return_value=landmarker))
 
-    ok, message = manager.start(StartMonitorRequest())
+    ok, message = manager.start(StartMonitorRequest(look_away_threshold_seconds=2.5))
     assert ok is True, message
     assert manager.get_status_payload()["monitor_running"] is True
+    assert manager.get_status_payload()["config"]["look_away_threshold_seconds"] == 2.5
     stopped, _ = manager.stop()
     assert stopped is True
     assert manager.get_status_payload()["monitor_running"] is False
@@ -203,6 +250,7 @@ if __name__ == "__main__":
     test_root_endpoint()
     test_health_endpoint()
     test_initial_monitor_status_is_idle()
+    test_monitor_status_contains_head_pose_and_road_attention_fields()
     test_stop_when_idle_raises_http_400()
     test_start_invalid_camera_fails_gracefully()
     test_duplicate_start_protection()

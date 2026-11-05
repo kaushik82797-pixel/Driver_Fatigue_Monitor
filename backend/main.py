@@ -39,6 +39,16 @@ from vision.driver_monitor import (
     UPPER_LIP_RIGHT,
     LOWER_LIP_RIGHT,
 )
+from vision.head_pose import (
+    estimate_head_pose,
+    classify_head_direction,
+    draw_head_pose_info,
+    HeadPoseCalibrator,
+)
+from vision.phone_detector import (
+    PhoneDetector,
+    draw_phone_detection,
+)
 
 
 # =====================================================================
@@ -51,6 +61,9 @@ class StartMonitorRequest(BaseModel):
     mar_threshold: float = Field(0.50, ge=0.10, le=1.50, description="MAR threshold for yawning")
     eye_consecutive_frames: int = Field(20, ge=1, le=300, description="Consecutive closed frames for drowsiness warning")
     mouth_consecutive_frames: int = Field(25, ge=1, le=300, description="Consecutive open frames for yawning alert")
+    look_away_threshold_seconds: float = Field(2.0, ge=0.5, le=10.0, description="Consecutive look-away seconds before warning")
+    phone_confidence_threshold: float = Field(0.40, ge=0.10, le=0.99, description="Confidence threshold for phone detection")
+    phone_detection_cadence: int = Field(3, ge=1, le=30, description="Process YOLO phone detection every N frames")
 
 
 # =====================================================================
@@ -72,6 +85,10 @@ class DriverMonitorManager:
         self._starting = False
         self._latest_frame: Optional[np.ndarray] = None
 
+        # Neutral head pose calibrator
+        self.head_pose_calibrator = HeadPoseCalibrator()
+        self.phone_detector: Optional[PhoneDetector] = None
+
         # Current session configuration
         self._config: Dict[str, Any] = {
             "camera_index": 0,
@@ -79,6 +96,9 @@ class DriverMonitorManager:
             "mar_threshold": 0.50,
             "eye_consecutive_frames": 20,
             "mouth_consecutive_frames": 25,
+            "look_away_threshold_seconds": 2.0,
+            "phone_confidence_threshold": 0.40,
+            "phone_detection_cadence": 3,
         }
 
         # Live telemetry statistics
@@ -103,6 +123,16 @@ class DriverMonitorManager:
         with self._lock:
             return self._is_running
 
+    def calibrate_head_pose(self) -> Dict[str, Any]:
+        """Resets the neutral head pose calibration buffer."""
+        with self._lock:
+            self.head_pose_calibrator.reset()
+            return {
+                "status": "calibrating",
+                "message": "Head pose neutral calibration reset. Please face forward steadily.",
+                "calibration": self.head_pose_calibrator.status()
+            }
+
     def start(self, req: StartMonitorRequest) -> tuple[bool, str]:
         """
         Starts the background camera processing thread.
@@ -118,12 +148,16 @@ class DriverMonitorManager:
             self._stop_event.clear()
             self._latest_frame = None
             self._starting = True
+            self.head_pose_calibrator.reset()
             self._config = {
                 "camera_index": req.camera_index,
                 "ear_threshold": req.ear_threshold,
                 "mar_threshold": req.mar_threshold,
                 "eye_consecutive_frames": req.eye_consecutive_frames,
                 "mouth_consecutive_frames": req.mouth_consecutive_frames,
+                "look_away_threshold_seconds": getattr(req, "look_away_threshold_seconds", 2.0),
+                "phone_confidence_threshold": getattr(req, "phone_confidence_threshold", 0.40),
+                "phone_detection_cadence": getattr(req, "phone_detection_cadence", 3),
             }
             self._stats = {
                 "frames_processed": 0,
@@ -146,7 +180,7 @@ class DriverMonitorManager:
                 return False, self._stats["error"]
 
         # Wait briefly for initialization so failures are returned by this request.
-        ready_deadline = time.monotonic() + 5.0
+        ready_deadline = time.monotonic() + 10.0
         while time.monotonic() < ready_deadline:
             with self._lock:
                 if not self._starting:
@@ -204,6 +238,7 @@ class DriverMonitorManager:
         Returns a thread-safe snapshot of monitoring status and telemetry.
         """
         with self._lock:
+            eval_dict = dict(self._latest_evaluation)
             return {
                 "monitor_running": self._is_running,
                 "monitor_starting": self._starting,
@@ -214,7 +249,14 @@ class DriverMonitorManager:
                 ),
                 "config": dict(self._config),
                 "stats": dict(self._stats),
-                "evaluation": dict(self._latest_evaluation)
+                "evaluation": eval_dict,
+                "calibration": self.head_pose_calibrator.status(),
+                "phone": eval_dict.get("phone", {
+                    "phone_detected": False,
+                    "phone_confidence": 0.0,
+                    "phone_detection_status": "NO_PHONE",
+                    "phone_alert": False,
+                }),
             }
 
     def get_latest_frame(self) -> Optional[np.ndarray]:
@@ -230,6 +272,7 @@ class DriverMonitorManager:
         """
         cap = None
         landmarker = None
+        phone_detector = None
         try:
             import mediapipe as mp
             # 1. Initialize Landmarker
@@ -255,6 +298,26 @@ class DriverMonitorManager:
                     self._stats["error"] = f"Failed to open camera index {cam_idx} in worker thread."
                 return
 
+            # 3. Initialize or reuse Phone Detector safely
+            phone_model_path = os.path.join(str(PROJECT_ROOT), "models", "yolov8n.pt")
+            with self._lock:
+                phone_detector = self.phone_detector
+
+            if phone_detector is None:
+                try:
+                    phone_detector = PhoneDetector(
+                        model_path=phone_model_path,
+                        confidence_threshold=self._config.get("phone_confidence_threshold", 0.40),
+                        cadence=self._config.get("phone_detection_cadence", 3),
+                    )
+                    with self._lock:
+                        self.phone_detector = phone_detector
+                except Exception:
+                    phone_detector = None
+            else:
+                phone_detector.confidence_threshold = self._config.get("phone_confidence_threshold", 0.40)
+                phone_detector.cadence_frames = self._config.get("phone_detection_cadence", 3)
+
             with self._lock:
                 self._starting = False
                 self._is_running = True
@@ -262,6 +325,10 @@ class DriverMonitorManager:
 
             eye_closed_frames = 0
             mouth_open_frames = 0
+            look_away_frames = 0
+            look_away_start_time = None
+            look_away_duration = 0.0
+            consecutive_face_missing_frames = 0
             frames_counted = 0
             start_time = time.time()
 
@@ -273,6 +340,7 @@ class DriverMonitorManager:
 
                 frames_counted += 1
                 h, w = frame.shape[:2]
+                now = time.monotonic()
 
                 # Convert to RGB and process with MediaPipe
                 rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
@@ -281,8 +349,13 @@ class DriverMonitorManager:
 
                 face_detected = len(result.face_landmarks) > 0
                 ear_left, ear_right, mar_val = 0.0, 0.0, 0.0
+                pose = None
+                head_direction = "NO_FACE"
+                neutral_pose = None
+                lm = None
 
                 if face_detected:
+                    consecutive_face_missing_frames = 0
                     lm = result.face_landmarks[0]
 
                     def to_px(idx):
@@ -309,21 +382,37 @@ class DriverMonitorManager:
                         p_c_l, p_c_r, p_top_c, p_bot_c, p_top_l, p_bot_l, p_top_r, p_bot_r
                     )
 
-                    # Draw a minimal face mesh overlay on the same frame being monitored.
-                    from mediapipe.tasks.python.vision import FaceLandmarksConnections
-                    for connection in FaceLandmarksConnections.FACE_LANDMARKS_TESSELATION:
-                        start_pt = lm[connection.start]
-                        end_pt = lm[connection.end]
-                        cv2.line(
-                            frame,
-                            (int(start_pt.x * w), int(start_pt.y * h)),
-                            (int(end_pt.x * w), int(end_pt.y * h)),
-                            (70, 220, 150),
-                            1,
-                            cv2.LINE_AA,
-                        )
+                    # Estimate Head Pose safely using existing landmarks and neutral calibration
+                    try:
+                        pose = estimate_head_pose(lm, w, h)
+                        if pose is not None:
+                            self.head_pose_calibrator.add_sample(pose)
+                            neutral_pose = self.head_pose_calibrator.get_neutral()
+                            head_direction = classify_head_direction(pose, neutral_pose=neutral_pose)
+                        else:
+                            head_direction = "NO_FACE"
+                    except Exception:
+                        pose = None
+                        head_direction = "NO_FACE"
 
-                    # Update counters
+                    # Draw a minimal face mesh overlay on the streaming frame
+                    try:
+                        from mediapipe.tasks.python.vision import FaceLandmarksConnections
+                        for connection in FaceLandmarksConnections.FACE_LANDMARKS_TESSELATION:
+                            start_pt = lm[connection.start]
+                            end_pt = lm[connection.end]
+                            cv2.line(
+                                frame,
+                                (int(start_pt.x * w), int(start_pt.y * h)),
+                                (int(end_pt.x * w), int(end_pt.y * h)),
+                                (70, 220, 150),
+                                1,
+                                cv2.LINE_AA,
+                            )
+                    except Exception:
+                        pass
+
+                    # Update fatigue counters
                     if ear_avg < self._config["ear_threshold"]:
                         eye_closed_frames += 1
                     else:
@@ -333,9 +422,71 @@ class DriverMonitorManager:
                         mouth_open_frames += 1
                     else:
                         mouth_open_frames = max(0, mouth_open_frames - 1)
+
+                    # Update road attention tracking
+                    if head_direction in ("LEFT", "RIGHT", "UP", "DOWN"):
+                        if look_away_start_time is None:
+                            look_away_start_time = now
+                        look_away_duration = now - look_away_start_time
+                        look_away_frames += 1
+                    elif head_direction == "FORWARD":
+                        look_away_start_time = None
+                        look_away_duration = 0.0
+                        look_away_frames = 0
+                    else:
+                        if look_away_start_time is not None:
+                            look_away_duration = now - look_away_start_time
+                            look_away_frames += 1
+
                 else:
+                    consecutive_face_missing_frames += 1
                     eye_closed_frames = 0
                     mouth_open_frames = 0
+                    if look_away_start_time is not None and consecutive_face_missing_frames <= 15:
+                        look_away_duration = now - look_away_start_time
+                        look_away_frames += 1
+                        head_direction = "LOOKING_AWAY"
+                    else:
+                        look_away_start_time = None
+                        look_away_duration = 0.0
+                        look_away_frames = 0
+                        head_direction = "NO_FACE"
+
+                # Run Mobile Phone Detection on frame
+                phone_data = None
+                if phone_detector is not None:
+                    try:
+                        phone_data = phone_detector.detect(frame, face_landmarks=lm if face_detected else None)
+                    except Exception as exc:
+                        phone_data = {
+                            "phone_detected": False,
+                            "phone_confidence": 0.0,
+                            "phone_detection_status": "ERROR",
+                            "phone_alert": False,
+                            "boxes": [],
+                            "usage_reason": None,
+                            "error": str(exc),
+                        }
+
+                # Draw head pose info and road attention indicators on streaming frame
+                draw_head_pose_info(frame, pose, head_direction, neutral_pose=neutral_pose)
+
+                # Draw phone detection overlay (bounding box + phone usage alert banner if triggered)
+                if phone_data is not None:
+                    draw_phone_detection(frame, phone_data)
+
+                look_away_limit = self._config.get("look_away_threshold_seconds", 2.0)
+                if look_away_duration >= look_away_limit and head_direction not in ("FORWARD", "NO_FACE"):
+                    cv2.putText(
+                        frame,
+                        f"LOOK-AWAY WARNING: {head_direction} ({look_away_duration:.1f}s)",
+                        (20, 195),
+                        cv2.FONT_HERSHEY_SIMPLEX,
+                        0.55,
+                        (0, 0, 255),
+                        2,
+                        cv2.LINE_AA,
+                    )
 
                 # Evaluate state using shared logic from vision/driver_monitor.py
                 evaluation = evaluate_driver_state(
@@ -348,7 +499,13 @@ class DriverMonitorManager:
                     mar_threshold=self._config["mar_threshold"],
                     eye_consecutive_frames=self._config["eye_consecutive_frames"],
                     mouth_consecutive_frames=self._config["mouth_consecutive_frames"],
-                    face_detected=face_detected
+                    face_detected=face_detected,
+                    head_pose=pose,
+                    head_direction=head_direction,
+                    look_away_frames=look_away_frames,
+                    look_away_duration=look_away_duration,
+                    look_away_threshold_seconds=look_away_limit,
+                    phone_data=phone_data,
                 )
 
                 # Compute approximate FPS
@@ -402,8 +559,8 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(
     title="Driver Fatigue & Distraction Safety Monitor",
-    description="REST API for real-time driver drowsiness and yawning telemetry.",
-    version="0.2.0",
+    description="REST API for real-time driver drowsiness, yawning, and road attention telemetry.",
+    version="0.3.0",
     lifespan=lifespan
 )
 
@@ -425,7 +582,7 @@ def read_root():
     return {
         "status": "online",
         "service": "Driver Fatigue & Distraction Safety Monitor API",
-        "version": "0.2.0",
+        "version": "0.3.0",
         "ready": True,
         "note": "Vision monitoring engine integrated. Call /api/monitor/status to inspect telemetry."
     }
@@ -440,9 +597,18 @@ def health():
 def get_monitor_status():
     """
     Returns the current monitoring status, active configuration,
-    and latest driver telemetry (EAR, MAR, frame counters, and alert states).
+    and latest driver telemetry (EAR, MAR, head pose, road attention, phone, and alerts).
     """
     return monitor_manager.get_status_payload()
+
+
+@app.post("/api/monitor/calibrate")
+def calibrate_head_pose():
+    """
+    Resets the neutral head pose calibration buffer.
+    The driver should look straight at the road for a few seconds to establish neutral baseline.
+    """
+    return monitor_manager.calibrate_head_pose()
 
 
 def _mjpeg_frames():
