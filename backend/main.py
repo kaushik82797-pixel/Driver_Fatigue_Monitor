@@ -4,7 +4,7 @@ Includes headless background worker for live video processing and telemetry endp
 """
 
 from contextlib import asynccontextmanager
-from typing import Optional, Dict, Any
+from typing import Optional, Dict, Any, Literal
 import os
 import sys
 import time
@@ -12,6 +12,10 @@ import threading
 import pathlib
 import numpy as np
 import cv2
+try:
+    import mediapipe as mp
+except ImportError:
+    mp = None
 
 from fastapi import FastAPI, HTTPException, status
 from fastapi.middleware.cors import CORSMiddleware
@@ -49,6 +53,11 @@ from vision.phone_detector import (
     PhoneDetector,
     draw_phone_detection,
 )
+from vision.distraction_classifier import DistractionClassifier
+try:
+    from training.config import DEFAULT_MODEL_PATH
+except ImportError:
+    DEFAULT_MODEL_PATH = PROJECT_ROOT / "models" / "driver_distraction_mobilenetv2.keras"
 
 
 # =====================================================================
@@ -64,6 +73,8 @@ class StartMonitorRequest(BaseModel):
     look_away_threshold_seconds: float = Field(2.0, ge=0.5, le=10.0, description="Consecutive look-away seconds before warning")
     phone_confidence_threshold: float = Field(0.40, ge=0.10, le=0.99, description="Confidence threshold for phone detection")
     phone_detection_cadence: int = Field(3, ge=1, le=30, description="Process YOLO phone detection every N frames")
+    phone_detection_enabled: bool = Field(True, description="Enable asynchronous YOLO phone detection")
+    phone_device: Literal["cpu", "0"] = Field("cpu", description="Use CPU by default; set '0' for CUDA GPU 0")
 
 
 # =====================================================================
@@ -84,10 +95,21 @@ class DriverMonitorManager:
         self._is_running = False
         self._starting = False
         self._latest_frame: Optional[np.ndarray] = None
+        self._camera_capture = None
+        self._camera_capture_lock = threading.Lock()
 
         # Neutral head pose calibrator
         self.head_pose_calibrator = HeadPoseCalibrator()
         self.phone_detector: Optional[PhoneDetector] = None
+        self.distraction_classifier = DistractionClassifier(
+            model_path=DEFAULT_MODEL_PATH, cadence=5
+        )
+        self._latest_distraction = {
+            "available": False, "predicted_class": None, "class_id": None,
+            "confidence": 0.0, "status": "MODEL_UNAVAILABLE",
+            "error": (f"Model file not found: {DEFAULT_MODEL_PATH}"
+                      if not DEFAULT_MODEL_PATH.is_file() else "Model has not been loaded yet"),
+        }
 
         # Current session configuration
         self._config: Dict[str, Any] = {
@@ -99,6 +121,8 @@ class DriverMonitorManager:
             "look_away_threshold_seconds": 2.0,
             "phone_confidence_threshold": 0.40,
             "phone_detection_cadence": 3,
+            "phone_detection_enabled": True,
+            "phone_device": "cpu",
         }
 
         # Live telemetry statistics
@@ -149,6 +173,24 @@ class DriverMonitorManager:
             self._latest_frame = None
             self._starting = True
             self.head_pose_calibrator.reset()
+            self.distraction_classifier.reset()
+            self._latest_distraction = {
+                "available": self.distraction_classifier.available,
+                "predicted_class": None,
+                "class_id": None,
+                "confidence": 0.0,
+                "confidence_percent": 0.0,
+                "status": "READY" if self.distraction_classifier.available else "MODEL_UNAVAILABLE",
+                "error": self.distraction_classifier.error,
+            }
+            self._latest_evaluation = evaluate_driver_state(
+                ear_left=0.0,
+                ear_right=0.0,
+                mar=0.0,
+                eye_closed_frames=0,
+                mouth_open_frames=0,
+                face_detected=False
+            )
             self._config = {
                 "camera_index": req.camera_index,
                 "ear_threshold": req.ear_threshold,
@@ -158,6 +200,8 @@ class DriverMonitorManager:
                 "look_away_threshold_seconds": getattr(req, "look_away_threshold_seconds", 2.0),
                 "phone_confidence_threshold": getattr(req, "phone_confidence_threshold", 0.40),
                 "phone_detection_cadence": getattr(req, "phone_detection_cadence", 3),
+                "phone_detection_enabled": getattr(req, "phone_detection_enabled", True),
+                "phone_device": getattr(req, "phone_device", "cpu"),
             }
             self._stats = {
                 "frames_processed": 0,
@@ -180,7 +224,7 @@ class DriverMonitorManager:
                 return False, self._stats["error"]
 
         # Wait briefly for initialization so failures are returned by this request.
-        ready_deadline = time.monotonic() + 10.0
+        ready_deadline = time.monotonic() + 15.0
         while time.monotonic() < ready_deadline:
             with self._lock:
                 if not self._starting:
@@ -205,7 +249,7 @@ class DriverMonitorManager:
             self._stop_event.set()
             self._stats["error"] = "Timed out initializing camera monitoring worker."
         if self._worker_thread:
-            self._worker_thread.join()
+            self._worker_thread.join(timeout=2.0)
         with self._lock:
             self._worker_thread = None
             self._starting = False
@@ -230,6 +274,25 @@ class DriverMonitorManager:
             self._starting = False
             self._worker_thread = None
             self._latest_frame = None
+            self._camera_capture = None
+            self.distraction_classifier.reset()
+            self._latest_distraction = {
+                "available": self.distraction_classifier.available,
+                "predicted_class": None,
+                "class_id": None,
+                "confidence": 0.0,
+                "confidence_percent": 0.0,
+                "status": "STANDBY" if self.distraction_classifier.available else "MODEL_UNAVAILABLE",
+                "error": self.distraction_classifier.error,
+            }
+            self._latest_evaluation = evaluate_driver_state(
+                ear_left=0.0,
+                ear_right=0.0,
+                mar=0.0,
+                eye_closed_frames=0,
+                mouth_open_frames=0,
+                face_detected=False
+            )
 
         return True, "Driver monitoring stopped successfully."
 
@@ -239,6 +302,22 @@ class DriverMonitorManager:
         """
         with self._lock:
             eval_dict = dict(self._latest_evaluation)
+            phone_model_path = os.path.join(str(PROJECT_ROOT), "models", "yolov8n.pt")
+            phone_enabled = self._config.get("phone_detection_enabled", True)
+            phone_weights_exist = os.path.isfile(phone_model_path)
+            phone_model = self.phone_detector.get_model_status() if self.phone_detector else {
+                "enabled": phone_enabled,
+                "available": False,
+                "status": ("DISABLED" if not phone_enabled else
+                           "ERROR" if self._stats.get("phone_detection_error") else
+                           "NOT_LOADED" if phone_weights_exist else "MODEL_UNAVAILABLE"),
+                "model_path": phone_model_path,
+                "confidence_threshold": self._config.get("phone_confidence_threshold", 0.40),
+                "inference_interval_frames": self._config.get("phone_detection_cadence", 3),
+                "device": self._config.get("phone_device", "cpu"),
+                "error": (None if not phone_enabled or phone_weights_exist else
+                          f"YOLO model file not found at: {phone_model_path}"),
+            }
             return {
                 "monitor_running": self._is_running,
                 "monitor_starting": self._starting,
@@ -256,7 +335,17 @@ class DriverMonitorManager:
                     "phone_confidence": 0.0,
                     "phone_detection_status": "NO_PHONE",
                     "phone_alert": False,
+                    "boxes": [],
+                    "last_detection_timestamp": None,
+                    "inference_timestamp": None,
                 }),
+                "phone_model": phone_model,
+                "distraction_model": {
+                    "available": self.distraction_classifier.available,
+                    "error": self.distraction_classifier.error,
+                    "model_path": str(self.distraction_classifier.model_path),
+                },
+                "distraction": dict(self._latest_distraction),
             }
 
     def get_latest_frame(self) -> Optional[np.ndarray]:
@@ -274,7 +363,10 @@ class DriverMonitorManager:
         landmarker = None
         phone_detector = None
         try:
-            import mediapipe as mp
+            if mp is None:
+                with self._lock:
+                    self._stats["error"] = "MediaPipe is not installed."
+                return
             # 1. Initialize Landmarker
             landmarker = initialize_landmarker(abs_model_path)
             if landmarker is None:
@@ -298,25 +390,28 @@ class DriverMonitorManager:
                     self._stats["error"] = f"Failed to open camera index {cam_idx} in worker thread."
                 return
 
-            # 3. Initialize or reuse Phone Detector safely
-            phone_model_path = os.path.join(str(PROJECT_ROOT), "models", "yolov8n.pt")
-            with self._lock:
-                phone_detector = self.phone_detector
+            with self._camera_capture_lock:
+                self._camera_capture = cap
 
-            if phone_detector is None:
-                try:
-                    phone_detector = PhoneDetector(
-                        model_path=phone_model_path,
-                        confidence_threshold=self._config.get("phone_confidence_threshold", 0.40),
-                        cadence=self._config.get("phone_detection_cadence", 3),
-                    )
-                    with self._lock:
-                        self.phone_detector = phone_detector
-                except Exception:
-                    phone_detector = None
-            else:
-                phone_detector.confidence_threshold = self._config.get("phone_confidence_threshold", 0.40)
-                phone_detector.cadence_frames = self._config.get("phone_detection_cadence", 3)
+            # 3. Start bounded phone inference in a separate worker. Model loading
+            # and prediction never block camera capture/MediaPipe processing.
+            phone_model_path = os.path.join(str(PROJECT_ROOT), "models", "yolov8n.pt")
+            try:
+                phone_detector = PhoneDetector(
+                    model_path=phone_model_path,
+                    confidence_threshold=self._config.get("phone_confidence_threshold", 0.40),
+                    cadence=self._config.get("phone_detection_cadence", 3),
+                    device=self._config.get("phone_device", "cpu"),
+                    autoload=False,
+                    enabled=self._config.get("phone_detection_enabled", True),
+                )
+                phone_detector.start_background()
+                with self._lock:
+                    self.phone_detector = phone_detector
+            except Exception as exc:
+                phone_detector = None
+                with self._lock:
+                    self._stats["phone_detection_error"] = str(exc)
 
             with self._lock:
                 self._starting = False
@@ -452,26 +547,67 @@ class DriverMonitorManager:
                         look_away_frames = 0
                         head_direction = "NO_FACE"
 
-                # Run Mobile Phone Detection on frame
+                # Non-blocking submit/poll: YOLO inference runs in its own
+                # single-thread worker with a queue that keeps only the newest frame.
                 phone_data = None
                 if phone_detector is not None:
                     try:
-                        phone_data = phone_detector.detect(frame, face_landmarks=lm if face_detected else None)
+                        phone_data = phone_detector.submit_frame(frame)
                     except Exception as exc:
                         phone_data = {
+                            "enabled": True,
+                            "model_available": phone_detector.is_available,
                             "phone_detected": False,
                             "phone_confidence": 0.0,
                             "phone_detection_status": "ERROR",
                             "phone_alert": False,
+                            "phone_alert_event": False,
                             "boxes": [],
-                            "usage_reason": None,
+                            "proximity_hint": None,
+                            "last_detection_timestamp": None,
+                            "inference_timestamp": None,
                             "error": str(exc),
                         }
+                else:
+                    phone_data = PhoneDetector._empty_result(
+                        "DISABLED" if not self._config.get("phone_detection_enabled", True) else "ERROR",
+                        enabled=self._config.get("phone_detection_enabled", True),
+                        error=(None if not self._config.get("phone_detection_enabled", True)
+                               else "Phone detector could not be initialized"),
+                    )
+
+                # State Farm classes describe driver posture and hand activity, so
+                # classify the complete camera frame rather than a face crop.
+                try:
+                    distraction_data = self.distraction_classifier.predict(frame)
+                except Exception as exc:
+                    distraction_data = {
+                        "available": False, "predicted_class": None, "class_id": None,
+                        "confidence": 0.0, "status": "PREDICTION_ERROR", "error": str(exc),
+                    }
+                if distraction_data.get("available"):
+                    label = distraction_data.get("predicted_class") or "Unknown"
+                    confidence = distraction_data.get("confidence_percent", 0.0)
+                    status_d = distraction_data.get("status")
+                    if status_d == "DISTRACTION_DETECTED":
+                        color = (0, 0, 255)
+                        display_text = f"Driver: {label} ({confidence:.1f}%)"
+                    elif status_d == "SAFE_DRIVING":
+                        color = (0, 200, 100)
+                        display_text = f"Driver: {label} ({confidence:.1f}%)"
+                    elif status_d == "LOW_CONFIDENCE":
+                        color = (0, 215, 255)
+                        display_text = f"Driver: {label} ({confidence:.1f}% - Low Conf)"
+                    else:
+                        color = (180, 180, 180)
+                        display_text = f"Driver: {label}"
+                    cv2.putText(frame, display_text, (20, 225),
+                                cv2.FONT_HERSHEY_SIMPLEX, 0.58, color, 2, cv2.LINE_AA)
 
                 # Draw head pose info and road attention indicators on streaming frame
                 draw_head_pose_info(frame, pose, head_direction, neutral_pose=neutral_pose)
 
-                # Draw phone detection overlay (bounding box + phone usage alert banner if triggered)
+                # Draw neutral phone detection overlay; detection does not establish use.
                 if phone_data is not None:
                     draw_phone_detection(frame, phone_data)
 
@@ -507,6 +643,7 @@ class DriverMonitorManager:
                     look_away_threshold_seconds=look_away_limit,
                     phone_data=phone_data,
                 )
+                evaluation["distraction"] = distraction_data
 
                 # Compute approximate FPS
                 elapsed = time.time() - start_time
@@ -515,6 +652,7 @@ class DriverMonitorManager:
                 # Thread-safe telemetry update
                 with self._lock:
                     self._latest_evaluation = evaluation
+                    self._latest_distraction = distraction_data
                     self._stats["frames_processed"] = frames_counted
                     self._stats["fps"] = current_fps
                     self._latest_frame = frame.copy()
@@ -529,16 +667,26 @@ class DriverMonitorManager:
                 except Exception as exc:
                     with self._lock:
                         self._stats["error"] = self._stats["error"] or f"Failed to release camera: {exc}"
+                finally:
+                    with self._camera_capture_lock:
+                        self._camera_capture = None
             if landmarker is not None:
                 try:
                     landmarker.close()
                 except Exception as exc:
                     with self._lock:
                         self._stats["error"] = self._stats["error"] or f"Failed to close FaceLandmarker: {exc}"
+            if phone_detector is not None:
+                try:
+                    phone_detector.stop_background()
+                except Exception as exc:
+                    with self._lock:
+                        self._stats["phone_detection_error"] = str(exc)
             with self._lock:
                 self._starting = False
                 self._is_running = False
                 self._latest_frame = None
+                self._camera_capture = None
 
 
 # Instantiate central monitor manager singleton

@@ -26,3 +26,7 @@ dist/
 Thumbs.db
 .vscode/
 .idea/
+
+# Training outputs
+training/outputs/
+

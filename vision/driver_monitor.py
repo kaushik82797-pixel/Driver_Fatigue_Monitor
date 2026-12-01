@@ -10,7 +10,7 @@ Metrics:
     - Mouth Aspect Ratio (MAR) for mouth opening
     - Head pose orientation (Yaw, Pitch, Roll) with neutral calibration
     - Road attention tracking and continuous look-away alerts
-    - Mobile phone detection & usage monitoring (YOLOv8)
+    - Mobile phone presence detection (YOLOv8)
     - Multi-factor independent state machines for drowsiness, yawning, gaze distraction & phone use
 
 Disclaimer:
@@ -233,6 +233,20 @@ def evaluate_driver_state(
     phone_status = phone_data.get("phone_detection_status", "NO_PHONE") if phone_data else "NO_PHONE"
     phone_alert = bool(phone_data and phone_data.get("phone_alert", False))
     phone_boxes = phone_data.get("boxes", []) if phone_data else []
+    phone_payload = {
+        "enabled": bool(phone_data.get("enabled", True)) if phone_data else True,
+        "model_available": bool(phone_data.get("model_available", False)) if phone_data else False,
+        "phone_detected": phone_detected,
+        "phone_confidence": round(phone_confidence, 3),
+        "phone_detection_status": phone_status,
+        "phone_alert": phone_alert,
+        "phone_alert_event": bool(phone_data.get("phone_alert_event", False)) if phone_data else False,
+        "boxes": phone_boxes,
+        "proximity_hint": phone_data.get("proximity_hint") if phone_data else None,
+        "last_detection_timestamp": phone_data.get("last_detection_timestamp") if phone_data else None,
+        "inference_timestamp": phone_data.get("inference_timestamp") if phone_data else None,
+        "error": phone_data.get("error") if phone_data else None,
+    }
 
     if not face_detected:
         return {
@@ -266,7 +280,7 @@ def evaluate_driver_state(
                 "yawn_alert": False,
                 "dual_alert": False,
                 "look_away_warning": False,
-                "phone_alert": False,
+                "phone_alert": phone_alert,
             },
             "head_pose": {
                 "yaw": 0.0,
@@ -275,18 +289,12 @@ def evaluate_driver_state(
                 "direction": "NO_FACE",
                 "available": False,
             },
-            "phone": {
-                "phone_detected": phone_detected,
-                "phone_confidence": round(phone_confidence, 3),
-                "phone_detection_status": phone_status,
-                "phone_alert": False,
-                "boxes": phone_boxes,
-            },
+            "phone": phone_payload,
             # Top-level convenience aliases
             "phone_detected": phone_detected,
             "phone_confidence": round(phone_confidence, 3),
             "phone_detection_status": phone_status,
-            "phone_alert": False,
+            "phone_alert": phone_alert,
         }
 
     # Evaluate eye closure state
@@ -341,7 +349,7 @@ def evaluate_driver_state(
     elif yawn_alert:
         primary_status = "YAWNING ALERT!"
     elif phone_alert:
-        primary_status = "DISTRACTION: CELL PHONE USAGE!"
+        primary_status = "PHONE DETECTED: Check driver context."
     elif look_away_warning:
         primary_status = f"DISTRACTION WARNING: Looking {head_direction}!"
     elif eye_state == "EYES_CLOSED" and mouth_state == "POSSIBLE_YAWN":
@@ -352,8 +360,6 @@ def evaluate_driver_state(
         primary_status = f"Possible Yawn ({mouth_open_frames}/{mouth_consecutive_frames})"
     elif road_attention == "LOOKING_AWAY":
         primary_status = f"Looking {head_direction} ({look_away_duration:.1f}s)"
-    elif phone_detected and phone_status == "PHONE_VISIBLE":
-        primary_status = "NORMAL (Phone Visible, Not in Use)"
     else:
         primary_status = "NORMAL (Driver Alert)"
 
@@ -397,13 +403,7 @@ def evaluate_driver_state(
             "direction": head_direction,
             "available": pose_available,
         },
-        "phone": {
-            "phone_detected": phone_detected,
-            "phone_confidence": round(phone_confidence, 3),
-            "phone_detection_status": phone_status,
-            "phone_alert": phone_alert,
-            "boxes": phone_boxes,
-        },
+        "phone": phone_payload,
         # Top-level convenience aliases
         "phone_detected": phone_detected,
         "phone_confidence": round(phone_confidence, 3),
@@ -458,7 +458,7 @@ def run_driver_monitor(
     """
     Runs combined webcam ingestion loop, MediaPipe landmark extraction,
     concurrent drowsiness/yawning detection, head pose calibration, road attention tracking,
-    and real-time mobile phone usage detection.
+    and real-time mobile phone presence detection.
     """
     import mediapipe as mp
 
@@ -703,7 +703,6 @@ def run_driver_monitor(
                 or state["alerts"]["drowsiness_warning"]
                 or state["alerts"]["yawn_alert"]
                 or state["alerts"]["look_away_warning"]
-                or state["alerts"]["phone_alert"]
             )
             if any_critical:
                 overall_color = (0, 0, 255)
@@ -711,7 +710,7 @@ def run_driver_monitor(
                 state["states"]["eye_state"] == "EYES_CLOSED"
                 or state["states"]["mouth_state"] == "POSSIBLE_YAWN"
                 or state["states"]["road_attention"] == "LOOKING_AWAY"
-                or state["states"]["phone_detection_status"] == "PHONE_VISIBLE"
+                or state["phone_detected"]
             ):
                 overall_color = (0, 165, 255)
 
@@ -932,13 +931,13 @@ def run_synthetic_tests() -> bool:
     assert s_noface["alerts"]["phone_alert"] is False
     print("[PASS] evaluate_driver_state(): No Face State Verified")
 
-    # 11. Phone Visible Only (Benign, No Alert)
+    # 11. Phone object detection is reported without assuming driver use.
     phone_vis = {
         "phone_detected": True,
         "phone_confidence": 0.85,
-        "phone_detection_status": "PHONE_VISIBLE",
-        "phone_alert": False,
-        "boxes": [{"x1": 500, "y1": 400, "x2": 580, "y2": 460, "confidence": 0.85, "status": "PHONE_VISIBLE"}],
+        "phone_detection_status": "PHONE_DETECTED",
+        "phone_alert": True,
+        "boxes": [{"x1": 500, "y1": 400, "x2": 580, "y2": 460, "confidence": 0.85, "status": "VISIBLE"}],
     }
     s_phone_vis = evaluate_driver_state(
         0.30, 0.30, 0.08, 0, 0,
@@ -946,19 +945,20 @@ def run_synthetic_tests() -> bool:
         head_direction="FORWARD",
         phone_data=phone_vis
     )
-    assert s_phone_vis["states"]["phone_detection_status"] == "PHONE_VISIBLE"
-    assert s_phone_vis["alerts"]["phone_alert"] is False
+    assert s_phone_vis["states"]["phone_detection_status"] == "PHONE_DETECTED"
+    assert s_phone_vis["alerts"]["phone_alert"] is True
     assert s_phone_vis["alerts"]["drowsiness_warning"] is False
     assert s_phone_vis["alerts"]["look_away_warning"] is False
-    print("[PASS] evaluate_driver_state(): Phone Visible Only (No Alert)")
+    print("[PASS] evaluate_driver_state(): Phone Detected (Use Not Inferred)")
 
-    # 12. Phone Usage Confirmed (Dangerous, Triggers Alert)
+    # 12. Near-face proximity remains a separate hint, not a use claim.
     phone_use = {
         "phone_detected": True,
         "phone_confidence": 0.92,
-        "phone_detection_status": "PHONE_USAGE",
+        "phone_detection_status": "PHONE_DETECTED",
         "phone_alert": True,
-        "boxes": [{"x1": 200, "y1": 180, "x2": 260, "y2": 260, "confidence": 0.92, "status": "PHONE_USAGE"}],
+        "proximity_hint": "NEAR_FACE",
+        "boxes": [{"x1": 200, "y1": 180, "x2": 260, "y2": 260, "confidence": 0.92, "status": "NEAR_FACE"}],
     }
     s_phone_use = evaluate_driver_state(
         0.30, 0.30, 0.08, 0, 0,
@@ -966,12 +966,12 @@ def run_synthetic_tests() -> bool:
         head_direction="FORWARD",
         phone_data=phone_use
     )
-    assert s_phone_use["states"]["phone_detection_status"] == "PHONE_USAGE"
+    assert s_phone_use["states"]["phone_detection_status"] == "PHONE_DETECTED"
     assert s_phone_use["alerts"]["phone_alert"] is True
     assert s_phone_use["alerts"]["drowsiness_warning"] is False
     assert s_phone_use["alerts"]["look_away_warning"] is False
-    assert "CELL PHONE USAGE" in s_phone_use["states"]["primary_status"]
-    print("[PASS] evaluate_driver_state(): Confirmed Phone Usage Verified (Alert Active)")
+    assert "PHONE DETECTED" in s_phone_use["states"]["primary_status"]
+    print("[PASS] evaluate_driver_state(): Phone Detection Alert")
 
     print("=" * 60)
     print(" All Synthetic Unit Tests PASSED Successfully! ")

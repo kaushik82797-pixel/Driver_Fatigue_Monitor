@@ -1,11 +1,13 @@
 """
 Unit tests for Mobile Phone Detection module (vision/phone_detector.py).
-Tests phone detection, proximity classification (PHONE_VISIBLE vs PHONE_USAGE),
-cadence frame skipping, temporal debounce, overlay drawing, and graceful error handling.
+Tests phone presence, optional proximity hints, cadence, rising-edge alert events,
+non-blocking inference, overlay drawing, and graceful error handling.
 """
 
 import sys
 import pathlib
+import time
+import threading
 import pytest
 import numpy as np
 from unittest.mock import Mock, MagicMock, patch
@@ -16,6 +18,7 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 from vision.phone_detector import PhoneDetector, draw_phone_detection, CELL_PHONE_CLASS_ID
+from vision.driver_monitor import evaluate_driver_state
 
 
 class DummyLandmark:
@@ -80,11 +83,14 @@ def test_missing_model_file_handled_gracefully(tmp_path):
     assert res["phone_detected"] is False
     assert res["phone_detection_status"] == "MODEL_UNAVAILABLE"
     assert res["phone_alert"] is False
+    assert res["phone_detection_status"] == "MODEL_UNAVAILABLE"
+    assert res["error"]
+    assert detector.get_model_status()["available"] is False
 
 
 def test_no_phone_detected():
     """Verify clean response when no phone is present in frame."""
-    detector = PhoneDetector(cadence=1)
+    detector = PhoneDetector(cadence=1, autoload=False)
     mock_model = Mock()
     mock_model.return_value = _create_mock_yolo_result([])
     detector.model = mock_model
@@ -97,11 +103,12 @@ def test_no_phone_detected():
     assert res["phone_alert"] is False
     assert res["phone_confidence"] == 0.0
     assert len(res["boxes"]) == 0
+    assert mock_model.call_args.kwargs["device"] == "cpu"
 
 
 def test_other_classes_ignored():
     """Verify detections of other COCO classes (e.g. person=0, cup=41) are ignored."""
-    detector = PhoneDetector(cadence=1)
+    detector = PhoneDetector(cadence=1, autoload=False)
     mock_model = Mock()
     # Class 0 (person) and class 41 (cup)
     mock_model.return_value = _create_mock_yolo_result([
@@ -117,12 +124,11 @@ def test_other_classes_ignored():
     assert res["phone_detection_status"] == "NO_PHONE"
 
 
-def test_phone_visible_away_from_head():
+def test_phone_detected_away_from_head_does_not_claim_use():
     """
-    Verify phone detected away from the driver's head (e.g. dashboard mount at bottom left)
-    is classified as PHONE_VISIBLE and does NOT trigger PHONE_USAGE alert.
+    Verify a detected phone is reported without claiming that the driver is using it.
     """
-    detector = PhoneDetector(cadence=1, consecutive_alert_frames=2)
+    detector = PhoneDetector(cadence=1, consecutive_alert_frames=2, autoload=False)
     mock_model = Mock()
     # Phone bounding box in bottom left corner: [20, 350, 100, 450]
     # Class 67 (cell phone) with 0.88 confidence
@@ -137,22 +143,26 @@ def test_phone_visible_away_from_head():
     # Frame 1
     res1 = detector.detect(frame, face_landmarks=lm)
     assert res1["phone_detected"] is True
-    assert res1["phone_detection_status"] == "PHONE_VISIBLE"
-    assert res1["phone_alert"] is False
+    assert res1["phone_detection_status"] == "PHONE_DETECTED"
+    assert res1["phone_alert"] is True
+    assert res1["phone_alert_event"] is True
+    assert res1["boxes"][0]["x1"] == 20
+    assert res1["inference_timestamp"] is not None
+    assert res1["last_detection_timestamp"] is not None
 
     # Frame 2
     res2 = detector.detect(frame, face_landmarks=lm)
     assert res2["phone_detected"] is True
-    assert res2["phone_detection_status"] == "PHONE_VISIBLE"
-    assert res2["phone_alert"] is False  # Must stay False because phone is not held to ear/face
+    assert res2["phone_detection_status"] == "PHONE_DETECTED"
+    assert res2["phone_alert"] is True
+    assert res2["phone_alert_event"] is False  # One rising event for a continuous detection.
 
 
-def test_phone_usage_near_ear_triggers_alert_after_debounce():
+def test_near_face_is_only_a_proximity_hint():
     """
-    Verify phone detected adjacent to the driver's ear (talking on phone)
-    is classified as PHONE_USAGE and triggers phone_alert after debounce frames.
+    Verify proximity to face is a hint and phone detection stays distinctly labeled.
     """
-    detector = PhoneDetector(cadence=1, consecutive_alert_frames=2)
+    detector = PhoneDetector(cadence=1, consecutive_alert_frames=2, autoload=False)
     mock_model = Mock()
     # Driver's left ear is at (0.68 * 640, 0.48 * 480) = (435, 230)
     # Phone held right over left ear: [400, 190, 470, 270]
@@ -164,23 +174,25 @@ def test_phone_usage_near_ear_triggers_alert_after_debounce():
     lm = _create_mock_face_landmarks()
     frame = np.zeros((480, 640, 3), dtype=np.uint8)
 
-    # Frame 1: Usage detected, but debounce requires 2 consecutive frames
+    # Frame 1: detection alert is immediate; no driver-use classification is made.
     res1 = detector.detect(frame, face_landmarks=lm)
     assert res1["phone_detected"] is True
-    assert res1["phone_detection_status"] == "PHONE_USAGE"
-    assert res1["phone_alert"] is False
+    assert res1["phone_detection_status"] == "PHONE_DETECTED"
+    assert res1["phone_alert"] is True
+    assert res1["proximity_hint"] == "NEAR_FACE"
 
-    # Frame 2: Confirmed debounce -> phone_alert becomes True
+    # A continuous detection does not re-emit the rising-edge event.
     res2 = detector.detect(frame, face_landmarks=lm)
     assert res2["phone_detected"] is True
-    assert res2["phone_detection_status"] == "PHONE_USAGE"
+    assert res2["phone_detection_status"] == "PHONE_DETECTED"
     assert res2["phone_alert"] is True
-    assert res2["usage_reason"] == "HELD_TO_EAR"
+    assert res2["phone_alert_event"] is False
+    assert res2["usage_reason"] is None
 
 
 def test_cadence_skipping():
     """Verify that PhoneDetector skips running YOLO every frame when cadence > 1."""
-    detector = PhoneDetector(cadence=3)
+    detector = PhoneDetector(cadence=3, autoload=False)
     mock_model = Mock()
     mock_model.return_value = _create_mock_yolo_result([])
     detector.model = mock_model
@@ -204,6 +216,83 @@ def test_cadence_skipping():
     assert mock_model.call_count == 2
 
 
+def test_phone_detection_event_rearms_after_stable_clear():
+    detector = PhoneDetector(cadence=1, consecutive_alert_frames=2, autoload=False)
+    phone_model = Mock()
+    phone_model.side_effect = [
+        _create_mock_yolo_result([(10, 10, 30, 30, 0.9, CELL_PHONE_CLASS_ID)]),
+        _create_mock_yolo_result([(10, 10, 30, 30, 0.9, CELL_PHONE_CLASS_ID)]),
+        _create_mock_yolo_result([]),
+        _create_mock_yolo_result([]),
+        _create_mock_yolo_result([(10, 10, 30, 30, 0.9, CELL_PHONE_CLASS_ID)]),
+    ]
+    detector.model = phone_model
+    frame = np.zeros((64, 64, 3), dtype=np.uint8)
+    assert detector.detect(frame)["phone_alert_event"] is True
+    assert detector.detect(frame)["phone_alert_event"] is False
+    detector.detect(frame)
+    detector.detect(frame)
+    assert detector.detect(frame)["phone_alert_event"] is True
+
+
+def test_inference_error_is_not_reported_as_no_phone(tmp_path):
+    detector = PhoneDetector(model_path=str(tmp_path / "mock.pt"), cadence=1, autoload=False)
+    detector.model = Mock(side_effect=RuntimeError("model failure"))
+    result = detector.detect(np.zeros((32, 32, 3), dtype=np.uint8))
+    assert result["phone_detection_status"] == "ERROR"
+    assert result["phone_detected"] is False
+    assert "model failure" in result["error"]
+
+
+def test_background_submit_does_not_wait_for_yolo_inference():
+    detector = PhoneDetector(cadence=1, autoload=False)
+    entered = threading.Event()
+    release = threading.Event()
+
+    def slow_inference(*_args, **_kwargs):
+        entered.set()
+        release.wait(2)
+        return _create_mock_yolo_result([])
+
+    detector.model = slow_inference
+    detector.is_available = True
+    detector.start_background()
+    frame = np.zeros((64, 64, 3), dtype=np.uint8)
+    start = time.monotonic()
+    detector.submit_frame(frame)
+    elapsed = time.monotonic() - start
+    assert elapsed < 0.1
+    assert entered.wait(1)
+    release.set()
+    detector.stop_background()
+
+
+def test_background_restart_discards_stale_stop_sentinel():
+    detector = PhoneDetector(autoload=False)
+    detector.model = Mock()
+    detector.is_available = True
+    detector._initialize_model = Mock(return_value=True)
+    detector._inference_queue.put_nowait(None)
+    detector.start_background()
+    time.sleep(0.05)
+    assert detector._inference_thread is not None
+    assert detector._inference_thread.is_alive()
+    detector.stop_background()
+
+
+def test_phone_model_failure_does_not_change_fatigue_or_mobile_classifier_payload():
+    result = evaluate_driver_state(
+        ear_left=0.1, ear_right=0.1, mar=0.1,
+        eye_closed_frames=25, mouth_open_frames=0,
+        phone_data={"phone_detected": False, "phone_detection_status": "MODEL_UNAVAILABLE",
+                    "phone_alert": False, "error": "weights missing"},
+    )
+    result["distraction"] = {"available": True, "predicted_class": "Safe driving"}
+    assert result["alerts"]["drowsiness_warning"] is True
+    assert result["phone"]["phone_detection_status"] == "MODEL_UNAVAILABLE"
+    assert result["distraction"]["available"] is True
+
+
 def test_draw_phone_detection_overlay():
     """Verify drawing function executes cleanly without throwing exceptions."""
     frame = np.zeros((480, 640, 3), dtype=np.uint8)
@@ -223,20 +312,20 @@ def test_draw_phone_detection_overlay():
     phone_data_visible = {
         "phone_detected": True,
         "phone_confidence": 0.85,
-        "phone_detection_status": "PHONE_VISIBLE",
+        "phone_detection_status": "PHONE_DETECTED",
         "phone_alert": False,
-        "boxes": [{"bbox": [50, 50, 150, 150], "confidence": 0.85, "status": "PHONE_VISIBLE"}],
+        "boxes": [{"bbox": [50, 50, 150, 150], "confidence": 0.85, "status": "VISIBLE"}],
     }
     out2 = draw_phone_detection(frame, phone_data_visible)
     assert out2 is not None
 
-    # 3. Phone usage alert
-    phone_data_usage = {
+    # 3. Near-face phone detection remains a neutral object alert.
+    phone_data_near_face = {
         "phone_detected": True,
         "phone_confidence": 0.95,
-        "phone_detection_status": "PHONE_USAGE",
+        "phone_detection_status": "PHONE_DETECTED",
         "phone_alert": True,
-        "boxes": [{"bbox": [400, 200, 480, 300], "confidence": 0.95, "status": "PHONE_USAGE"}],
+        "boxes": [{"bbox": [400, 200, 480, 300], "confidence": 0.95, "status": "NEAR_FACE"}],
     }
-    out3 = draw_phone_detection(frame, phone_data_usage)
+    out3 = draw_phone_detection(frame, phone_data_near_face)
     assert out3 is not None

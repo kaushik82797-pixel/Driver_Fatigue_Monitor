@@ -36,7 +36,8 @@ button:disabled { opacity: .48; cursor: not-allowed; }
 .brand strong { font-family: 'Space Grotesk', sans-serif; font-size: 17px; }
 .brand span { color: var(--muted); font-size: 11px; margin-top: 4px; }
 .nav-label { color: #66748d; font-size: 10px; font-weight: 700; letter-spacing: 1.6px; padding: 0 12px 13px; }
-.nav-item { display: flex; align-items: center; gap: 13px; padding: 13px 14px; margin-bottom: 7px; border-radius: 9px; color: #a0acc1; font-size: 13px; }
+.nav-item { display: flex; align-items: center; gap: 13px; padding: 13px 14px; margin-bottom: 7px; border-radius: 9px; color: #a0acc1; font-size: 13px; cursor: pointer; transition: all .15s ease; user-select: none; }
+.nav-item:hover { color: #e7edf7; background: #162035; }
 .nav-item span { width: 17px; font-size: 18px; text-align: center; }
 .nav-item.active { color: #a1f5ce; background: #1b3a36; border: 1px solid #285247; }
 .sidebar-bottom { margin-top: auto; }
@@ -200,6 +201,19 @@ h1 { font-size: clamp(24px, 3vw, 31px); letter-spacing: -.8px; margin-bottom: 0;
   gap: 14px;
   margin-top: 18px;
 }
+.distraction-summary {
+  display: grid;
+  grid-template-columns: 2fr 1fr 1.3fr;
+  gap: 14px;
+  margin: 18px 0 10px;
+}
+.distraction-summary > div {
+  background: #0e1526;
+  border: 1px solid #233149;
+  border-radius: 10px;
+  padding: 15px 16px;
+  min-width: 0;
+}
 .telemetry-card {
   background: #0e1526;
   border: 1px solid #233149;
@@ -246,6 +260,75 @@ h1 { font-size: clamp(24px, 3vw, 31px); letter-spacing: -.8px; margin-bottom: 0;
   margin-top: 4px;
 }
 
+/* Diagnostic & Status Tab Styles */
+.status-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(320px, 1fr));
+  gap: 18px;
+  margin-top: 18px;
+}
+.status-card {
+  background: var(--panel);
+  border: 1px solid #253149;
+  border-radius: 13px;
+  padding: 20px;
+}
+.status-card h4 {
+  margin: 0 0 14px;
+  font-family: 'Space Grotesk', sans-serif;
+  font-size: 14px;
+  color: #c5d3ea;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+.status-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12px;
+}
+.status-table tr {
+  border-bottom: 1px solid #1a253a;
+}
+.status-table tr:last-child {
+  border-bottom: none;
+}
+.status-table td {
+  padding: 8px 4px;
+}
+.status-table td:first-child {
+  color: var(--muted);
+  width: 48%;
+}
+.status-table td:last-child {
+  font-weight: 500;
+  text-align: right;
+  word-break: break-all;
+}
+.code-pill {
+  font-family: monospace;
+  font-size: 11px;
+  padding: 2px 6px;
+  border-radius: 4px;
+  background: #18253b;
+  color: #8ae4bc;
+  border: 1px solid #283e60;
+}
+.camera-select-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-bottom: 12px;
+}
+.camera-select {
+  background: #121c2e;
+  border: 1px solid #283955;
+  color: #e7edf7;
+  padding: 6px 10px;
+  border-radius: 6px;
+  font-size: 12px;
+}
+
 .footer { display: flex; justify-content: space-between; gap: 12px; padding-top: 23px; color: #68758d; font-size: 10px; }
 
 @media (max-width: 1200px) {
@@ -269,6 +352,7 @@ h1 { font-size: clamp(24px, 3vw, 31px); letter-spacing: -.8px; margin-bottom: 0;
   .metric-value { font-size: 27px; }
   .content-grid { grid-template-columns: minmax(0, 1fr); }
   .telemetry-grid { grid-template-columns: 1fr; }
+  .distraction-summary { grid-template-columns: 1fr; }
   .panel { padding: 15px; }
   .camera-placeholder { min-height: 230px; padding: 18px; }
   .camera-stream-frame { min-height: 230px; }

@@ -6,3 +6,8 @@ opencv-python>=4.9.0.80
 mediapipe>=0.10.11
 numpy>=1.26.4
 ultralytics>=8.0.0
+tensorflow==2.21.0
+pandas>=2.0
+scikit-learn>=1.4
+matplotlib>=3.8
+

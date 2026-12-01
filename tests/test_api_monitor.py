@@ -99,6 +99,12 @@ def test_monitor_status_contains_head_pose_and_road_attention_fields():
     assert "phone" in eval_dict
     assert "calibration" in payload
     assert "phone" in payload
+    assert "phone_model" in payload
+    assert "status" in payload["phone_model"]
+    assert "enabled" in payload["phone_model"]
+    assert "distraction" in payload
+    assert "distraction_model" in payload
+    assert payload["distraction"]["available"] is False
     assert "look_away_threshold_seconds" in payload["config"]
 
 
@@ -229,6 +235,34 @@ def test_concurrent_start_only_creates_one_worker(monkeypatch, tmp_path):
     if manager.is_running():
         manager.stop()
     assert len(results) == 1 and results[0][0] is True
+
+
+def test_repeated_start_stop_cycles(monkeypatch, tmp_path):
+    """Verify that DriverMonitorManager can complete multiple sequential start-stop cycles."""
+    model = tmp_path / "model.task"
+    model.touch()
+    manager = backend_main.DriverMonitorManager(str(model))
+
+    for cycle in range(3):
+        cap = Mock()
+        cap.isOpened.return_value = True
+        cap.read.side_effect = [(True, np.zeros((4, 4, 3), dtype=np.uint8))]
+        landmarker = Mock()
+        landmarker.detect.return_value = Mock(face_landmarks=[])
+        monkeypatch.setattr(backend_main.cv2, "VideoCapture", Mock(return_value=cap))
+        monkeypatch.setattr(backend_main, "initialize_landmarker", Mock(return_value=landmarker))
+
+        ok, msg = manager.start(StartMonitorRequest())
+        assert ok is True, f"Cycle {cycle} start failed: {msg}"
+        assert manager.is_running() is True
+        assert manager.get_status_payload()["monitor_running"] is True
+
+        stopped, stop_msg = manager.stop()
+        assert stopped is True, f"Cycle {cycle} stop failed: {stop_msg}"
+        assert manager.is_running() is False
+        assert manager.get_status_payload()["monitor_running"] is False
+        cap.release.assert_called_once()
+        landmarker.close.assert_called_once()
 
 
 def test_duplicate_start_protection():
