@@ -1,19 +1,22 @@
-# Datasets & Models
+
+# Datasets (keep locally, don't upload to GitHub)
 datasets/*
 !datasets/.gitkeep
-models/*
-!models/.gitkeep
-*.h5
-*.pt
-*.pth
-*.onnx
 
-# Python & Virtual Envs
+# Models (include required model files)
+models/*
+!models/driver_distraction_best.keras
+!models/driver_distraction_mobilenetv2.keras
+!models/face_landmarker.task
+!models/yolov8n.pt
+
+# Python
 __pycache__/
 *.py[cod]
 .venv/
 venv/
 env/
+.pytest_cache/
 
 # Node / Frontend
 node_modules/
@@ -29,4 +32,3 @@ Thumbs.db
 
 # Training outputs
 training/outputs/
-
