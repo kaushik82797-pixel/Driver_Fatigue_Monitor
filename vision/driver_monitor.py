@@ -30,6 +30,13 @@ import urllib.request
 from typing import Optional, Dict, Any, List
 import numpy as np
 import cv2
+from pathlib import Path
+
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+MODELS_DIR = PROJECT_ROOT / "models"
+
+DEFAULT_FACE_MODEL = MODELS_DIR / "face_landmarker.task"
+DEFAULT_PHONE_MODEL = MODELS_DIR / "yolov8n.pt"
 
 try:
     from vision.head_pose import (
@@ -103,23 +110,47 @@ KEY_MOUTH_INDICES = [
 # Model Management & Landmarker Initialization
 # =====================================================================
 
-def ensure_model_asset(model_path: str = "models/face_landmarker.task") -> str:
+def ensure_model_asset(model_path=None) -> Optional[str]:
     """
-    Ensures that the MediaPipe face_landmarker.task model file is available.
-    Reuses existing file; downloads from Google repository if missing.
+    Resolve the MediaPipe model using an absolute path.
+    Download only if the model is genuinely missing.
     """
-    if os.path.exists(model_path):
-        return model_path
+    if model_path is None:
+        model_path = DEFAULT_FACE_MODEL
 
-    os.makedirs(os.path.dirname(os.path.abspath(model_path)), exist_ok=True)
-    url = "https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task"
-    print(f"[*] Downloading MediaPipe model asset to {model_path}...")
+    model_path = Path(model_path)
+
+    if not model_path.is_absolute():
+        model_path = PROJECT_ROOT / model_path
+
+    model_path = model_path.resolve()
+
+    if model_path.is_file():
+        print(f"[OK] Face model found: {model_path}")
+        return str(model_path)
+
+    print(f"[ERROR] Face model not found: {model_path}")
+
+    model_path.parent.mkdir(parents=True, exist_ok=True)
+
+    url = (
+        "https://storage.googleapis.com/mediapipe-models/"
+        "face_landmarker/face_landmarker/float16/1/"
+        "face_landmarker.task"
+    )
+
     try:
-        urllib.request.urlretrieve(url, model_path)
-        print(f"[OK] Downloaded model asset ({os.path.getsize(model_path)} bytes)")
+        print(f"[*] Downloading model to {model_path}")
+        urllib.request.urlretrieve(url, str(model_path))
+
+        if model_path.is_file() and model_path.stat().st_size > 0:
+            print(f"[OK] Model downloaded: {model_path.stat().st_size} bytes")
+            return str(model_path)
+
     except Exception as e:
-        print(f"[ERROR] Failed to download model asset: {e}")
-        return None
+        print(f"[ERROR] Model download failed: {e}")
+
+    return None
 
     return model_path
 
