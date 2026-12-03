@@ -3,8 +3,9 @@
 datasets/*
 !datasets/.gitkeep
 
-# Models (include required model files)
-models/*
+# Models - include all model files
+!models/
+!models/**
 !models/driver_distraction_best.keras
 !models/driver_distraction_mobilenetv2.keras
 !models/face_landmarker.task
